@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,14 +15,76 @@ const (
 	MsgPong     byte = 4
 	MsgChunk    byte = 5
 	MsgChunkAck byte = 6
+	MsgFileMeta byte = 7
+	MsgFileDone byte = 8
 	MsgError    byte = 255
 
-	MaxPayloadBytes = 4 * 1024 * 1024 // 4 MB guard against corrupt frames
+	MaxPayloadBytes  = 4 * 1024 * 1024 // 4 MB guard against corrupt frames
+	DefaultChunkSize = 512 * 1024
 )
+
+type FileMeta struct {
+	Name string `json:"name"`
+	Size int64  `json:"size"`
+}
+
+type ChunkAck struct {
+	Index  uint64 `json:"index"`
+	Offset int64  `json:"offset"`
+	OK     bool   `json:"ok"`
+	Err    string `json:"err,omitempty"`
+}
+
+type FileDone struct {
+	TotalChunks uint64 `json:"total_chunks"`
+	TotalBytes  int64  `json:"total_bytes"`
+}
 
 type Frame struct {
 	Type    byte
 	Payload []byte
+}
+
+const chunkHeaderSize = 16
+
+func EncodeChunkPayload(index uint64, offset int64, data []byte) ([]byte, error) {
+	if chunkHeaderSize+len(data) > MaxPayloadBytes {
+		return nil, fmt.Errorf("chunk too large: %d bytes", len(data))
+	}
+	buf := make([]byte, chunkHeaderSize+len(data))
+	binary.BigEndian.PutUint64(buf[0:8], index)
+	binary.BigEndian.PutUint64(buf[8:16], uint64(offset))
+	copy(buf[chunkHeaderSize:], data)
+	return buf, nil
+}
+
+func DecodeChunkPayload(payload []byte) (index uint64, offset int64, data []byte, err error) {
+	if len(payload) < chunkHeaderSize {
+		return 0, 0, nil, fmt.Errorf("short chunk payload: %d bytes", len(payload))
+	}
+	index = binary.BigEndian.Uint64(payload[0:8])
+	offset = int64(binary.BigEndian.Uint64(payload[8:16]))
+	data = payload[chunkHeaderSize:]
+	return index, offset, data, nil
+}
+
+func EncodeJSONFrame(msgType byte, v any) (Frame, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return Frame{}, err
+	}
+	if len(b) > MaxPayloadBytes {
+		return Frame{}, fmt.Errorf("encoded payload exceeds MaxPayloadBytes: %d", len(b))
+	}
+	return Frame{Type: msgType, Payload: b}, nil
+}
+
+func DecodeJSONFrame[T any](f Frame) (T, error) {
+	var out T
+	if err := json.Unmarshal(f.Payload, &out); err != nil {
+		return out, err
+	}
+	return out, nil
 }
 
 func WriteFrame(w io.Writer, f Frame) error {

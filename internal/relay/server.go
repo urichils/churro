@@ -170,7 +170,7 @@ func (s *Server) registerSender(code string, sender net.Conn) {
 		})
 		_ = old.conn.Close()
 	}
-
+	
 	log.Printf("sender waiting on code %q", code)
 }
 

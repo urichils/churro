@@ -4,7 +4,6 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"os/signal"
 	"syscall"
@@ -64,6 +63,8 @@ func main() {
 }
 
 func runSend(ctx context.Context, relayAddr, code, filePath string, maxRTT, keepalive time.Duration) error {
+	_ = maxRTT
+
 	peer, err := transport.DialRelay(ctx, relayAddr, 10*time.Second)
 	if err != nil {
 		return fmt.Errorf("dial relay: %w", err)
@@ -89,17 +90,17 @@ func runSend(ctx context.Context, relayAddr, code, filePath string, maxRTT, keep
 		fmt.Fprintf(os.Stderr, "keepalive write failed: %v\n", err)
 	})
 
-	// Receiver joins by sending MsgPing (our RTT probe) or another frame once bridged.
+	// Wait until receiver joins and sends its RTT probe (MsgPing).
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		f, err := peer.ReadFrame()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
-			if err == io.EOF {
-				return fmt.Errorf("relay closed connection")
-			}
-			return fmt.Errorf("read frame: %w", err)
+			return fmt.Errorf("read frame while waiting for peer: %w", err)
 		}
 
 		switch f.Type {
@@ -108,8 +109,16 @@ func runSend(ctx context.Context, relayAddr, code, filePath string, maxRTT, keep
 				Type:    protocol.MsgPong,
 				Payload: f.Payload,
 			})
+			fmt.Printf("peer paired, sending %s...\n", filePath)
+			if err := peer.SendFile(ctx, filePath, protocol.DefaultChunkSize); err != nil {
+				return fmt.Errorf("send file: %w", err)
+			}
+			fmt.Printf("transfer complete: %s\n", filePath)
+			return nil
+
 		case protocol.MsgPong:
-			fmt.Printf("peer active (pong received)\n")
+			// Keepalive pong while waiting for peer.
+
 		case protocol.MsgError:
 			return fmt.Errorf("relay error: %s", string(f.Payload))
 		}
@@ -145,30 +154,12 @@ func runGet(ctx context.Context, relayAddr, code string, maxRTT, keepalive time.
 		fmt.Fprintf(os.Stderr, "keepalive write failed: %v\n", err)
 	})
 
-	for {
-		f, err := peer.ReadFrame()
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			if err == io.EOF {
-				return fmt.Errorf("peer disconnected")
-			}
-			return fmt.Errorf("read frame: %w", err)
-		}
-
-		switch f.Type {
-		case protocol.MsgPing:
-			_ = peer.WriteFrame(protocol.Frame{
-				Type:    protocol.MsgPong,
-				Payload: f.Payload,
-			})
-		case protocol.MsgPong:
-			// Keepalive pong received; connection is warm.
-		case protocol.MsgError:
-			return fmt.Errorf("relay error: %s", string(f.Payload))
-		}
+	savedPath, err := peer.ReceiveFile(ctx, ".")
+	if err != nil {
+		return fmt.Errorf("receive file: %w", err)
 	}
+	fmt.Printf("saved file to %s\n", savedPath)
+	return nil
 }
 
 func usage() {
