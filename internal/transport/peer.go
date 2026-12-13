@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -135,9 +136,20 @@ func (p *PeerConn) SendFile(ctx context.Context, filePath string, chunkSize int)
 		return fmt.Errorf("send file meta: %w", err)
 	}
 
+	resume, err := p.waitFileResume()
+	if err != nil {
+		return err
+	}
+
+	if resume.ResumeOffset > 0 {
+		if _, err := f.Seek(resume.ResumeOffset, io.SeekStart); err != nil {
+			return fmt.Errorf("seek to resume offset %d: %w", resume.ResumeOffset, err)
+		}
+	}
+
 	buf := make([]byte, chunkSize)
-	var index uint64
-	var offset int64
+	index := resume.ResumeChunk
+	offset := resume.ResumeOffset
 
 	for offset < info.Size() {
 		if err := ctx.Err(); err != nil {
@@ -146,7 +158,9 @@ func (p *PeerConn) SendFile(ctx context.Context, filePath string, chunkSize int)
 
 		n, readErr := f.Read(buf)
 		if n > 0 {
-			payload, err := protocol.EncodeChunkPayload(index, offset, buf[:n])
+			data := buf[:n]
+			sum := sha256.Sum256(data)
+			payload, err := protocol.EncodeChunkPayload(index, offset, sum, data)
 			if err != nil {
 				return err
 			}
@@ -188,6 +202,26 @@ func (p *PeerConn) SendFile(ctx context.Context, filePath string, chunkSize int)
 		return fmt.Errorf("send file done: %w", err)
 	}
 	return nil
+}
+
+func (p *PeerConn) waitFileResume() (protocol.FileResume, error) {
+	for {
+		f, err := p.ReadFrame()
+		if err != nil {
+			return protocol.FileResume{}, fmt.Errorf("read file resume: %w", err)
+		}
+		switch f.Type {
+		case protocol.MsgPing:
+			_ = p.WriteFrame(protocol.Frame{Type: protocol.MsgPong, Payload: f.Payload})
+		case protocol.MsgPong:
+		case protocol.MsgFileResume:
+			return protocol.DecodeJSONFrame[protocol.FileResume](f)
+		case protocol.MsgError:
+			return protocol.FileResume{}, fmt.Errorf("remote error: %s", string(f.Payload))
+		default:
+			return protocol.FileResume{}, fmt.Errorf("unexpected frame type %d while waiting for resume info", f.Type)
+		}
+	}
 }
 
 func (p *PeerConn) waitChunkAck(expectedIndex uint64) (protocol.ChunkAck, error) {
@@ -254,11 +288,37 @@ func (p *PeerConn) ReceiveFile(ctx context.Context, outDir string) (string, erro
 	}
 
 	outPath := filepath.Join(outDir, safeName)
-	outFile, err := os.OpenFile(outPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
+	partPath := outPath + ".part"
+
+	partFile, err := os.OpenFile(partPath, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
-		return "", fmt.Errorf("open output file: %w", err)
+		return "", fmt.Errorf("open part file: %w", err)
 	}
-	defer outFile.Close()
+	defer func() {
+		if partFile != nil {
+			_ = partFile.Close()
+		}
+	}()
+
+	partInfo, err := partFile.Stat()
+	if err != nil {
+		return "", fmt.Errorf("stat part file: %w", err)
+	}
+
+	chunkSize := int64(protocol.DefaultChunkSize)
+	resumeChunks := uint64(partInfo.Size() / chunkSize)
+	resumeOffset := int64(resumeChunks) * chunkSize
+
+	resumeFrame, err := protocol.EncodeJSONFrame(protocol.MsgFileResume, protocol.FileResume{
+		ResumeOffset: resumeOffset,
+		ResumeChunk:  resumeChunks,
+	})
+	if err != nil {
+		return "", fmt.Errorf("encode file resume: %w", err)
+	}
+	if err := p.WriteFrame(resumeFrame); err != nil {
+		return "", fmt.Errorf("send file resume: %w", err)
+	}
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -274,10 +334,9 @@ func (p *PeerConn) ReceiveFile(ctx context.Context, outDir string) (string, erro
 			_ = p.WriteFrame(protocol.Frame{Type: protocol.MsgPong, Payload: f.Payload})
 
 		case protocol.MsgPong:
-			// Ignore keepalive/RTT pongs.
 
 		case protocol.MsgChunk:
-			idx, offset, data, err := protocol.DecodeChunkPayload(f.Payload)
+			idx, offset, sum, data, err := protocol.DecodeChunkPayload(f.Payload)
 			if err != nil {
 				ackFrame, _ := protocol.EncodeJSONFrame(protocol.MsgChunkAck, protocol.ChunkAck{
 					OK:  false,
@@ -287,7 +346,19 @@ func (p *PeerConn) ReceiveFile(ctx context.Context, outDir string) (string, erro
 				return "", err
 			}
 
-			if _, wErr := outFile.WriteAt(data, offset); wErr != nil {
+			actualSum := sha256.Sum256(data)
+			if actualSum != sum {
+				ackFrame, _ := protocol.EncodeJSONFrame(protocol.MsgChunkAck, protocol.ChunkAck{
+					Index:  idx,
+					Offset: offset,
+					OK:     false,
+					Err:    "sha256 checksum mismatch",
+				})
+				_ = p.WriteFrame(ackFrame)
+				return "", fmt.Errorf("chunk %d checksum mismatch", idx)
+			}
+
+			if _, wErr := partFile.WriteAt(data, offset); wErr != nil {
 				ackFrame, _ := protocol.EncodeJSONFrame(protocol.MsgChunkAck, protocol.ChunkAck{
 					Index:  idx,
 					Offset: offset,
@@ -318,8 +389,16 @@ func (p *PeerConn) ReceiveFile(ctx context.Context, outDir string) (string, erro
 			if done.TotalBytes != meta.Size {
 				return "", fmt.Errorf("size mismatch: got %d bytes, expected %d", done.TotalBytes, meta.Size)
 			}
-			if err := outFile.Sync(); err != nil {
-				return "", fmt.Errorf("sync output file: %w", err)
+			if err := partFile.Sync(); err != nil {
+				return "", fmt.Errorf("sync part file: %w", err)
+			}
+			if err := partFile.Close(); err != nil {
+				return "", fmt.Errorf("close part file: %w", err)
+			}
+			partFile = nil
+
+			if err := os.Rename(partPath, outPath); err != nil {
+				return "", fmt.Errorf("rename part file to final destination: %w", err)
 			}
 			return outPath, nil
 
