@@ -15,6 +15,8 @@ import (
 	"churro/internal/protocol"
 )
 
+type ProgressFunc func(transferred, total int64)
+
 type PeerConn struct {
 	Conn net.Conn
 	wmu  sync.Mutex
@@ -107,6 +109,10 @@ func (p *PeerConn) StartKeepalive(ctx context.Context, interval time.Duration, o
 }
 
 func (p *PeerConn) SendFile(ctx context.Context, filePath string, chunkSize int) error {
+	return p.SendFileWithProgress(ctx, filePath, chunkSize, nil)
+}
+
+func (p *PeerConn) SendFileWithProgress(ctx context.Context, filePath string, chunkSize int, onProgress ProgressFunc) error {
 	if chunkSize <= 0 {
 		chunkSize = protocol.DefaultChunkSize
 	}
@@ -151,6 +157,10 @@ func (p *PeerConn) SendFile(ctx context.Context, filePath string, chunkSize int)
 	index := resume.ResumeChunk
 	offset := resume.ResumeOffset
 
+	if onProgress != nil {
+		onProgress(offset, info.Size())
+	}
+
 	for offset < info.Size() {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -181,6 +191,10 @@ func (p *PeerConn) SendFile(ctx context.Context, filePath string, chunkSize int)
 
 			offset += int64(n)
 			index++
+
+			if onProgress != nil {
+				onProgress(offset, info.Size())
+			}
 		}
 
 		if readErr == io.EOF {
@@ -253,6 +267,10 @@ func (p *PeerConn) waitChunkAck(expectedIndex uint64) (protocol.ChunkAck, error)
 }
 
 func (p *PeerConn) ReceiveFile(ctx context.Context, outDir string) (string, error) {
+	return p.ReceiveFileWithProgress(ctx, outDir, nil)
+}
+
+func (p *PeerConn) ReceiveFileWithProgress(ctx context.Context, outDir string, onProgress ProgressFunc) (string, error) {
 	var meta protocol.FileMeta
 
 	for {
@@ -320,6 +338,11 @@ func (p *PeerConn) ReceiveFile(ctx context.Context, outDir string) (string, erro
 		return "", fmt.Errorf("send file resume: %w", err)
 	}
 
+	written := resumeOffset
+	if onProgress != nil {
+		onProgress(written, meta.Size)
+	}
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -367,6 +390,13 @@ func (p *PeerConn) ReceiveFile(ctx context.Context, outDir string) (string, erro
 				})
 				_ = p.WriteFrame(ackFrame)
 				return "", fmt.Errorf("write chunk %d at offset %d: %w", idx, offset, wErr)
+			}
+
+			if end := offset + int64(len(data)); end > written {
+				written = end
+			}
+			if onProgress != nil {
+				onProgress(written, meta.Size)
 			}
 
 			ackFrame, err := protocol.EncodeJSONFrame(protocol.MsgChunkAck, protocol.ChunkAck{
