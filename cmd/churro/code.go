@@ -7,7 +7,7 @@ import (
 )
 
 var adjectives = []string{
-	"amber", "cinnamon", "crimson", "golden", " toasted", "velvet", "warm", "spicy",
+	"amber", "cinnamon", "crimson", "golden", "toasted", "velvet", "warm", "spicy",
 }
 
 var nouns = []string{
